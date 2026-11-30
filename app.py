@@ -1,305 +1,305 @@
 import os
+import re
 import uuid
+import json
 import base64
-import sqlite3
-import secrets
 import hmac
-import time
-import logging
-from collections import defaultdict, deque
-from datetime import datetime, timezone, timedelta
-from functools import wraps
-from threading import Lock
-from urllib.parse import urlparse
+import sqlite3
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
-from flask import (
-    Flask, request, jsonify, render_template_string, session
-)
+from flask import Flask, request, jsonify, session, render_template_string
 
 try:
     import psycopg2
+    from psycopg2.extras import RealDictCursor
 except Exception:
     psycopg2 = None
+    RealDictCursor = None
 
-
-# =========================================================
-# RIGAN AI - SECURITY HARDENED EDITION
-# Keeps: Chat, Vision, Image Generation, browser voice,
-# PostgreSQL/Neon, SQLite fallback, and conversation history.
-# =========================================================
+# ============================================================
+# RIGAN AI ULTIMATE - SMART MEMORY EDITION
+# Additive database design: does not delete old RIGAN tables.
+# ============================================================
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
-
-APP_NAME = "RIGAN AI"
-OWNER_NAME = (
-    os.getenv("OWNER_NAME", "Ligan Murangiri").strip()
-    or "Ligan Murangiri"
+app.secret_key = os.getenv("SECRET_KEY") or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "true").lower() == "true",
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
 )
 
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_FILE = os.getenv("SQLITE_FILE", "rigan_v16.db")
-
+APP_NAME = "RIGAN AI ULTIMATE"
+OWNER_NAME = (os.getenv("OWNER_NAME", "Ligan Murangiri").strip() or "Ligan Murangiri")
+ORIGIN_COUNTRY = "Kenya"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_API_KEY = (
     os.getenv("OPENROUTER_API_KEY")
     or os.getenv("OPENAI_API_KEY")
     or os.getenv("OPENAI_KEY")
-    or ""
-).strip()
-
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+)
 CHAT_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
 VISION_MODEL = os.getenv("VISION_MODEL", "google/gemini-2.5-flash")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "google/gemini-2.5-flash-image")
-APP_URL = os.getenv("APP_URL", "https://riganai.onrender.com").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+OWNER_PIN = os.getenv("OWNER_PIN", "").strip()
+APP_URL = os.getenv("APP_URL", "https://riganai.onrender.com")
 
-MAX_IMAGE_SIZE = 6 * 1024 * 1024
-MAX_MESSAGE_LENGTH = 12000
-MAX_IMAGE_PROMPT = 1500
-CHAT_TIMEOUT = (15, 120)
-IMAGE_TIMEOUT = (15, 180)
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-# Set FLASK_SECRET_KEY in Render Environment.
-SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "").strip()
-if not SECRET_KEY:
-    SECRET_KEY = secrets.token_urlsafe(48)
-    app.logger.warning(
-        "FLASK_SECRET_KEY is missing. Sessions may reset after restart."
-    )
-
-app.secret_key = SECRET_KEY
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
-    SESSION_REFRESH_EACH_REQUEST=True,
-)
-
-logging.basicConfig(level=logging.INFO)
-
-if DATABASE_URL and not psycopg2:
-    raise RuntimeError(
-        "DATABASE_URL is set but psycopg2-binary is unavailable."
-    )
-
-if urlparse(OPENROUTER_BASE_URL).hostname != "openrouter.ai":
-    raise RuntimeError("Invalid OpenRouter API host.")
+NAIROBI = ZoneInfo("Africa/Nairobi")
 
 
-SYSTEM_PROMPT = f"""
-You are {APP_NAME}, an AI assistant created by {OWNER_NAME}.
-You are helpful, truthful, respectful, and clear.
-You can answer questions, explain ideas, help with learning and writing,
-analyze images supplied by the user, and help generate images when the
-image-generation service is available.
-Do not claim abilities or access that you do not have.
-If image generation fails, explain that the image service or selected
-model may not be available; do not pretend an image was created.
-Reply in the language used by the user. You can communicate in Swahili
-and English. Be concise unless the user asks for detail.
-Only mention the creator when the user asks who created or owns you.
-"""
+def now_kenya():
+    return datetime.now(NAIROBI)
 
 
-# ------------------------- DATABASE -------------------------
-
-def utc_now():
+def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
 def db_connect():
-    if DATABASE_URL and psycopg2:
-        url = DATABASE_URL
-        if url.startswith("postgres://"):
-            url = "postgresql://" + url[len("postgres://"):]
-        return psycopg2.connect(
-            url,
-            connect_timeout=15,
-            sslmode="require"
-        )
-
-    conn = sqlite3.connect(SQLITE_FILE, timeout=20)
+    if DATABASE_URL:
+        if not psycopg2:
+            raise RuntimeError("DATABASE_URL ipo lakini psycopg2 haijasakinishwa. Ongeza psycopg2-binary kwenye requirements.txt.")
+        return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+    conn = sqlite3.connect(os.getenv("SQLITE_FILE", "rigan_smart_memory.db"), timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+def db_execute(sql, params=(), fetch=False):
+    conn = db_connect()
+    cur = conn.cursor()
+    try:
+        if DATABASE_URL:
+            sql = sql.replace("?", "%s")
+        cur.execute(sql, params)
+        rows = cur.fetchall() if fetch else None
+        conn.commit()
+        return rows
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
 def init_db():
-    conn = db_connect()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                id TEXT PRIMARY KEY,
-                conversation_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation
-            ON chat_messages (conversation_id, created_at)
-        """)
-        conn.commit()
-    finally:
-        conn.close()
+    statements = [
+        """CREATE TABLE IF NOT EXISTS rigan_users (
+            id TEXT PRIMARY KEY, display_name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS rigan_smart_messages (
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS rigan_smart_memories (
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL, category TEXT NOT NULL,
+            content TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'conversation', created_at TEXT NOT NULL
+        )""",
+    ]
+    for statement in statements:
+        db_execute(statement)
+    db_execute("CREATE INDEX IF NOT EXISTS idx_rigan_smart_messages_user_time ON rigan_smart_messages (user_id, created_at)")
+    db_execute("CREATE INDEX IF NOT EXISTS idx_rigan_smart_messages_conversation ON rigan_smart_messages (user_id, conversation_id, created_at)")
+    db_execute("CREATE INDEX IF NOT EXISTS idx_rigan_smart_memories_user_time ON rigan_smart_memories (user_id, created_at)")
 
 
-def save_message(conversation_id, role, content):
-    conn = db_connect()
-    try:
-        cur = conn.cursor()
-        sql = """
-            INSERT INTO chat_messages
-            (id, conversation_id, role, content, created_at)
-            VALUES (%s, %s, %s, %s, %s)
-        """ if DATABASE_URL and psycopg2 else """
-            INSERT INTO chat_messages
-            (id, conversation_id, role, content, created_at)
-            VALUES (?, ?, ?, ?, ?)
-        """
-        cur.execute(sql, (
-            str(uuid.uuid4()),
-            conversation_id,
-            role,
-            str(content),
-            utc_now()
-        ))
-        conn.commit()
-    finally:
-        conn.close()
+# ---------------- USER / OWNER IDENTITY ----------------
 
-
-def get_history(conversation_id, limit=20):
-    conn = db_connect()
-    try:
-        cur = conn.cursor()
-        sql = """
-            SELECT role, content FROM chat_messages
-            WHERE conversation_id = %s
-            ORDER BY created_at DESC LIMIT %s
-        """ if DATABASE_URL and psycopg2 else """
-            SELECT role, content FROM chat_messages
-            WHERE conversation_id = ?
-            ORDER BY created_at DESC LIMIT ?
-        """
-        cur.execute(sql, (conversation_id, limit))
-        rows = list(reversed(cur.fetchall()))
-        return [
-            {"role": row[0], "content": row[1]}
-            for row in rows
-        ]
-    finally:
-        conn.close()
-
-
-# ------------------------- RATE LIMITING -------------------------
-# In-process limiter. For multiple Render instances, use a shared
-# Redis/database-backed limiter in a later deployment.
-
-_RATE_LOCK = Lock()
-_RATE_BUCKETS = defaultdict(deque)
-_RATE_RULES = {
-    "chat": (20, 60),
-    "image": (5, 60),
-    "session": (30, 60),
-}
-_RATE_MAX_KEYS = 10000
-
-
-def rate_limit(kind):
-    limit, window = _RATE_RULES[kind]
-
-    def decorator(func):
-        @wraps(func)
-        def wrapped(*args, **kwargs):
-            now = time.monotonic()
-            identity = session.get("conversation_id")
-            if not identity:
-                identity = request.remote_addr or "unknown"
-            key = (kind, str(identity))
-
-            with _RATE_LOCK:
-                bucket = _RATE_BUCKETS[key]
-                while bucket and now - bucket[0] > window:
-                    bucket.popleft()
-
-                if len(bucket) >= limit:
-                    return jsonify(
-                        error="Maombi ni mengi sana. Tafadhali subiri kidogo."
-                    ), 429
-
-                bucket.append(now)
-
-                if len(_RATE_BUCKETS) > _RATE_MAX_KEYS:
-                    _RATE_BUCKETS.clear()
-
-            return func(*args, **kwargs)
-        return wrapped
-    return decorator
-
-
-# ------------------------- SESSION / CSRF -------------------------
-
-def ensure_session():
-    if not session.get("conversation_id"):
-        session["conversation_id"] = str(uuid.uuid4())
-        session["csrf_token"] = secrets.token_urlsafe(32)
+def get_user_id():
+    if session.get("owner_verified") is True:
+        return "owner-ligan-murangiri"
+    if not session.get("rigan_user_id"):
+        session["rigan_user_id"] = str(uuid.uuid4())
         session.permanent = True
-
-    if not session.get("csrf_token"):
-        session["csrf_token"] = secrets.token_urlsafe(32)
-
-    return session["conversation_id"], session["csrf_token"]
+    return session["rigan_user_id"]
 
 
-def require_csrf(func):
-    @wraps(func)
-    def wrapped(*args, **kwargs):
-        expected = session.get("csrf_token", "")
-        supplied = request.headers.get("X-CSRF-Token", "")
-
-        if (
-            not expected
-            or not supplied
-            or not hmac.compare_digest(expected, supplied)
-        ):
-            return jsonify(
-                error="Session security check failed. Refresh the page."
-            ), 403
-
-        return func(*args, **kwargs)
-    return wrapped
+def is_owner():
+    return session.get("owner_verified") is True
 
 
-# ------------------------- CREATOR IDENTITY -------------------------
-
-def creator_identity_answer(message):
-    text = (message or "").lower()
-    patterns = (
-        "who created you", "who made you", "who is your creator",
-        "who owns you", "who developed you", "who built you",
-        "nani amekutengeneza", "nani alikutengeneza",
-        "nani alikuumba", "nani mmiliki wako",
-        "nani amekuunda", "umetengenezwa na nani",
-        "uliundwa na nani", "mtengenezaji wako ni nani",
-    )
-    if any(pattern in text for pattern in patterns):
-        return (
-            f"Mimi ni {APP_NAME}. Nimetengenezwa na kumilikiwa na "
-            f"{OWNER_NAME}."
+def register_user_if_needed(user_id):
+    name = OWNER_NAME if user_id == "owner-ligan-murangiri" else ""
+    rows = db_execute("SELECT id FROM rigan_users WHERE id = ?", (user_id,), fetch=True)
+    if not rows:
+        db_execute(
+            "INSERT INTO rigan_users (id, display_name, created_at) VALUES (?, ?, ?)",
+            (user_id, name, now_iso()),
         )
+
+
+def save_message(user_id, conversation_id, role, content):
+    db_execute(
+        "INSERT INTO rigan_smart_messages (id, user_id, conversation_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), user_id, conversation_id, role, str(content)[:30000], now_iso()),
+    )
+
+
+def get_recent_history(user_id, conversation_id, limit=14):
+    rows = db_execute(
+        "SELECT role, content FROM rigan_smart_messages WHERE user_id = ? AND conversation_id = ? ORDER BY created_at DESC LIMIT ?",
+        (user_id, conversation_id, limit), fetch=True,
+    )
+    return [{"role": row["role"], "content": row["content"]} for row in reversed(rows or [])]
+
+
+def get_today_messages(user_id, limit=24):
+    # Start of the current Kenya day converted to UTC for the stored timestamps.
+    local_midnight = now_kenya().replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff_utc = local_midnight.astimezone(timezone.utc).isoformat()
+    rows = db_execute(
+        "SELECT role, content, created_at FROM rigan_smart_messages WHERE user_id = ? AND created_at >= ? ORDER BY created_at ASC LIMIT ?",
+        (user_id, cutoff_utc, limit), fetch=True,
+    )
+    return list(rows or [])
+
+
+def search_old_messages(user_id, message, limit=8):
+    # Lightweight keyword recall across all previous conversations for this user.
+    words = [w for w in re.findall(r"[\w'-]{4,}", (message or "").lower()) if w not in {
+        "kwani", "habari", "mambo", "unajua", "unakumbuka", "please", "what", "when", "where", "about", "that", "this", "with", "from", "have", "were", "your", "yours"
+    }][:5]
+    if not words:
+        return []
+    clauses = " OR ".join(["LOWER(content) LIKE ?"] * len(words))
+    params = [user_id] + [f"%{word}%" for word in words] + [limit]
+    rows = db_execute(
+        f"SELECT role, content, created_at FROM rigan_smart_messages WHERE user_id = ? AND ({clauses}) ORDER BY created_at DESC LIMIT ?",
+        tuple(params), fetch=True,
+    )
+    return list(reversed(rows or []))
+
+
+def save_memory(user_id, content, category="personal", source="conversation"):
+    content = (content or "").strip()
+    if not content:
+        return
+    # Avoid creating exact duplicate memories for the same user.
+    existing = db_execute(
+        "SELECT id FROM rigan_smart_memories WHERE user_id = ? AND LOWER(content) = LOWER(?) LIMIT 1",
+        (user_id, content), fetch=True,
+    )
+    if existing:
+        return
+    db_execute(
+        "INSERT INTO rigan_smart_memories (id, user_id, category, content, source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), user_id, category, content[:3000], source, now_iso()),
+    )
+
+
+def get_memories(user_id, limit=40):
+    rows = db_execute(
+        "SELECT category, content, created_at FROM rigan_smart_memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+        (user_id, limit), fetch=True,
+    )
+    return list(reversed(rows or []))
+
+
+def auto_capture_memories(user_id, message):
+    """Capture only clear first-person facts; do not guess sensitive traits."""
+    text = (message or "").strip()
+    patterns = [
+        (r"^(?:mimi\s+)?naitwa\s+(.{2,80})[.!]?$", "name"),
+        (r"^(?:my name is|i am called)\s+(.{2,80})[.!]?$", "name"),
+        (r"^(?:ninapenda|napenda)\s+(.{2,180})[.!]?$", "preference"),
+        (r"^(?:i like|i love|my favourite is|my favorite is)\s+(.{2,180})[.!]?$", "preference"),
+        (r"^(?:ninafanya kazi ya|kazi yangu ni)\s+(.{2,180})[.!]?$", "work"),
+        (r"^(?:i work as|my job is)\s+(.{2,180})[.!]?$", "work"),
+        (r"^(?:ninatoka|ninaishi)\s+(.{2,120})[.!]?$", "location_shared"),
+        (r"^(?:i live in|i come from)\s+(.{2,120})[.!]?$", "location_shared"),
+    ]
+    for pattern, category in patterns:
+        match = re.match(pattern, text, flags=re.IGNORECASE)
+        if match:
+            save_memory(user_id, f"{category}: {match.group(1).strip()}", category, "user_statement")
+            break
+
+
+def memory_command(user_id, message):
+    text = (message or "").strip()
+    match = re.match(r"^(?:/remember|kumbuka kwamba|kumbuka kuwa|kumbuka)\s+(.+)$", text, flags=re.IGNORECASE)
+    if match:
+        save_memory(user_id, match.group(1).strip(), "user_note", "explicit_request")
+        return "Sawa. Nimehifadhi taarifa hiyo kwenye kumbukumbu zako za muda mrefu."
     return None
 
 
-# ------------------------- OPENROUTER -------------------------
+# ---------------- AI IDENTITY / PROMPT ----------------
+
+def creator_identity_answer(message):
+    text = (message or "").lower().strip()
+    patterns = (
+        "nani ametengeneza wewe", "nani amekutengeneza", "nani alikutengeneza",
+        "nani alikuumba", "nani amekuumba", "nani alitengeneza rigan",
+        "nani ametengeneza rigan", "nani aliumba rigan", "mtengenezaji wako nani",
+        "mmiliki wako nani", "nani anakumiliki", "who created you", "who made you",
+        "who is your creator", "who owns you", "who developed you", "who built rigan",
+        "where were you made", "where was rigan made", "ulitengenezwa nchi gani",
+        "rigan imetengenezwa wapi", "rigan ilitengenezwa wapi",
+    )
+    if any(term in text for term in patterns):
+        if any(word in text for word in ("who", "created", "made", "owner", "developed", "built")):
+            return f"I am {APP_NAME}. The RIGAN application was created and is owned by {OWNER_NAME} in Kenya. The AI model powering the app may be provided by a separate model provider."
+        if any(word in text for word in ("where", "nchi", "wapi")):
+            return f"RIGAN AI ni programu iliyotengenezwa na {OWNER_NAME} nchini Kenya. 🇰🇪"
+        return f"Mimi ni RIGAN AI ULTIMATE. Nimetengenezwa na kumilikiwa na {OWNER_NAME}, nchini Kenya. 🇰🇪 RIGAN inaweza kutumia modeli ya AI kutoka kwa mtoa huduma mwingine; hilo ni tofauti na umiliki wa programu."
+    return None
+
+
+def build_system_prompt(user_id, conversation_id, current_message):
+    local_now = now_kenya()
+    memories = get_memories(user_id, 40)
+    recent = get_recent_history(user_id, conversation_id, 14)
+    older = search_old_messages(user_id, current_message, 8)
+    today_rows = get_today_messages(user_id, 24)
+    memory_text = "\n".join(f"- [{m['category']}] {m['content']}" for m in memories) or "Hakuna kumbukumbu binafsi zilizohifadhiwa bado."
+    old_text = "\n".join(f"- [{m['created_at']}] {m['role']}: {m['content'][:700]}" for m in older) or "Hakuna mazungumzo ya zamani yanayolingana na swali hili."
+    today_text = "\n".join(f"- {m['role']}: {m['content'][:700]}" for m in today_rows) or "Bado hakuna mazungumzo yaliyohifadhiwa leo."
+    owner_context = (
+        f"Mtumiaji huyu amethibitishwa kuwa OWNER: {OWNER_NAME}."
+        if user_id == "owner-ligan-murangiri" else
+        "Mtumiaji huyu ni mtumiaji wa kawaida. Usimwite mmiliki wala kudai kuwa amethibitishwa kama mmiliki."
+    )
+    return f"""
+WEWE NI {APP_NAME}, programu ya AI iliyoundwa na kumilikiwa na {OWNER_NAME} nchini Kenya.
+UTAMBULISHO NA ASILI:
+- Programu ya RIGAN ilitengenezwa nchini Kenya. Nchi ya asili ya programu ni Kenya.
+- Mmiliki na mtengenezaji wa programu ya RIGAN ni {OWNER_NAME}.
+- Tofautisha programu ya RIGAN na modeli ya AI inayoiendesha. Mtoa modeli kupitia OpenRouter si lazima awe mmiliki au mtengenezaji wa programu ya RIGAN.
+- Usibuni taarifa kuhusu watu. Usidai kumtambua mtu kwa sura au jina pekee.
+- {owner_context}
+LUGHA NA TABIA:
+- Jibu kwa lugha ya mtumiaji, hasa Kiswahili au Kiingereza.
+- Kuwa mkweli. Usidai una internet, habari za moja kwa moja, au uwezo ambao haujapewa.
+- Unaweza kutumia tarehe na muda wa Kenya uliotolewa hapa chini. Tofautisha tarehe ya sasa na matukio ya zamani.
+- Kumbukumbu ni taarifa ambazo mtumiaji ameshiriki au kuomba zihifadhiwe; si uthibitisho wa ukweli wa kila jambo.
+- Tumia kumbukumbu za mtumiaji huyu tu. Usifichue au kuchanganya kumbukumbu za watu wengine.
+- Ikiwa huoni jibu kwenye kumbukumbu, sema hujalihifadhi badala ya kubuni.
+- Huwezi kujifunza upya modeli yako mwenyewe; programu huhifadhi historia na kumbukumbu kwenye database.
+MUDA WA SASA (AFRICA/NAIROBI): {local_now.strftime('%A, %d %B %Y %H:%M:%S %Z')}
+KUMBUKUMBU ZA MUDA MREFU ZA MTUMIAJI HUYU:
+{memory_text}
+MAZUNGUMZO YA LEO (MUDA WA KENYA):
+{today_text}
+MAZUNGUMZO YA ZAMANI YANAYOWEZA KUHUSIANA:
+{old_text}
+""".strip()
+
+
+# ---------------- OPENROUTER ----------------
 
 def api_headers():
     if not OPENROUTER_API_KEY:
-        raise RuntimeError("API_KEY_MISSING")
-
+        raise RuntimeError("OPENROUTER_API_KEY haijawekwa kwenye Render Environment.")
     return {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
@@ -308,604 +308,583 @@ def api_headers():
     }
 
 
-def safe_api_error(response, service):
-    # Do not send provider response bodies or internal details to visitors.
-    app.logger.warning(
-        "%s returned HTTP %s", service, response.status_code
-    )
-    return f"{service} service error ({response.status_code})."
-
-
-def openrouter_chat(messages, model):
+def openrouter_chat(messages, model, max_tokens=1800):
     response = requests.post(
         f"{OPENROUTER_BASE_URL}/chat/completions",
         headers=api_headers(),
-        json={
-            "model": model,
-            "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": 1800,
-        },
-        timeout=CHAT_TIMEOUT,
+        json={"model": model, "messages": messages, "temperature": 0.65, "max_tokens": max_tokens},
+        timeout=120,
     )
-
     if not response.ok:
-        raise RuntimeError(safe_api_error(response, "OpenRouter chat"))
-
+        try:
+            detail = response.json().get("error", {}).get("message", response.text)
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OpenRouter chat error ({response.status_code}): {detail[:700]}")
     data = response.json()
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError("AI haikurudisha jibu.")
-
-    message = choices[0].get("message") or {}
-    content = message.get("content", "")
-
+        raise RuntimeError("OpenRouter haikurudisha jibu.")
+    content = choices[0].get("message", {}).get("content", "")
     if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                parts.append(item.get("text", ""))
-        content = "\n".join(parts)
-
-    content = str(content).strip()
-    if not content:
-        raise RuntimeError("AI haikurudisha jibu.")
-    return content
+        content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
+    answer = str(content).strip()
+    if not answer:
+        raise RuntimeError("Model imerudisha jibu tupu.")
+    return answer
 
 
-# ------------------------- IMAGE VALIDATION -------------------------
-
-def validate_image(raw, mimetype):
-    if not raw:
-        raise ValueError("Picha haina data.")
-
-    if len(raw) > MAX_IMAGE_SIZE:
-        raise ValueError("Picha iwe chini ya 6 MB.")
-
-    signatures = {
-        "image/jpeg": lambda b: b.startswith(b"\xff\xd8\xff"),
-        "image/png": lambda b: b.startswith(b"\x89PNG\r\n\x1a\n"),
-        "image/webp": lambda b: (
-            len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP"
-        ),
-    }
-
-    checker = signatures.get(mimetype)
-    if not checker or not checker(raw):
-        raise ValueError(
-            "Aina halisi ya picha haijathibitishwa. Tumia JPG, PNG au WEBP."
-        )
-
-    if mimetype == "image/jpeg" and not raw.endswith(b"\xff\xd9"):
-        raise ValueError("Picha ya JPG haijakamilika.")
-
-    if mimetype == "image/png" and b"IEND" not in raw[-16:]:
-        raise ValueError("Picha ya PNG haijakamilika.")
-
-    return True
+def make_image(prompt):
+    response = requests.post(
+        f"{OPENROUTER_BASE_URL}/images",
+        headers=api_headers(),
+        json={"model": IMAGE_MODEL, "prompt": prompt},
+        timeout=240,
+    )
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.ok:
+        err = data.get("error", {}) if isinstance(data, dict) else {}
+        raise RuntimeError(err.get("message") or response.text[:600] or "Image API error")
+    items = data.get("data") or []
+    if not items:
+        raise RuntimeError("Model haikurudisha picha. Hakikisha IMAGE_MODEL inaunga mkono image generation.")
+    item = items[0]
+    if item.get("b64_json"):
+        return f"data:{item.get('media_type') or 'image/png'};base64,{item['b64_json']}"
+    url = item.get("url")
+    if url and url.startswith(("https://", "http://", "data:image/")):
+        return url
+    raise RuntimeError("Jibu la image API halina picha inayoweza kuonyeshwa.")
 
 
-# ------------------------- HTML INTERFACE -------------------------
+# ---------------- WEB UI ----------------
 
-PAGE = r"""
-<!DOCTYPE html>
-<html lang="sw">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#050805">
-<title>RIGAN AI</title>
+PAGE = r'''<!doctype html>
+<html lang="sw"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><meta name="theme-color" content="#06100b"><title>RIGAN AI ULTIMATE</title>
 <style>
-:root{--green:#39ff65;--dark:#050805}
-*{box-sizing:border-box}
-body{margin:0;background:var(--dark);color:white;font-family:Arial,sans-serif;min-height:100vh;display:flex;flex-direction:column}
-header{text-align:center;padding:18px 10px 12px;border-bottom:1px solid #174d22}
-h1{margin:0;color:var(--green);letter-spacing:3px;font-size:28px}
-.sub{font-size:11px;color:#9bff9b;margin-top:6px;letter-spacing:1px}
-#chat{flex:1;overflow-y:auto;padding:14px;max-width:900px;width:100%;margin:auto}
-.bubble{padding:12px 14px;border-radius:14px;margin:10px 0;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
-.bot{background:#101a12;border:1px solid #23552c;margin-right:auto}
-.user{background:#12351b;border:1px solid var(--green);margin-left:auto}
-.who{font-size:10px;color:var(--green);font-weight:bold;margin-bottom:6px;letter-spacing:1px}
-.bubble img{display:block;max-width:100%;max-height:420px;border-radius:10px;margin-top:10px}
-.controls{width:100%;max-width:900px;margin:0 auto;padding:10px 12px 14px;border-top:1px solid #174d22}
-.buttons{display:flex;gap:8px;margin-bottom:10px}
-button{border:1px solid var(--green);border-radius:10px;background:#101a12;color:var(--green);padding:12px 10px;font-weight:bold;cursor:pointer}
-button.active{background:var(--green);color:#001500}
-button:disabled{opacity:.5;cursor:wait}
-#message{flex:1;min-width:0;background:#090d09;border:2px solid var(--green);border-radius:13px;color:white;padding:13px;font-size:16px;outline:none}
-#send{background:var(--green);color:#001500;padding:0 20px;font-size:17px}
-#status{font-size:12px;color:#9bff9b;min-height:16px;padding:0 3px 5px}
-.small{font-size:11px;color:#aaa;text-align:center;margin-top:7px}
-.entry{display:flex;gap:8px}
-@media(max-width:390px){button{font-size:12px;padding:10px 3px}.entry{gap:6px}#send{padding:0 13px}}
-</style>
-</head>
-<body>
-<header>
-<h1>RIGAN AI</h1>
-<div class="sub">ULTIMATE | VOICE + VISION + IMAGE AI</div>
-</header>
-
-<main id="chat">
-<div class="bubble bot">
-<div class="who">RIGAN AI</div>
-Habari! Mimi ni RIGAN AI.
-Naweza kujibu maswali, kusikiliza sauti,
-kuchambua picha na kutengeneza picha.
-Andika ujumbe wako au tumia vitufe hapa chini.
-</div>
-</main>
-
-<section class="controls">
-<div id="status"></div>
-<div class="buttons">
-<button id="listen" type="button">🎙️ SIKILIZA</button>
-<button id="voice" class="active" type="button">🔊 SAUTI ON</button>
-<button id="picture" type="button">🖼️ PICHA</button>
-</div>
-<div class="entry">
-<input id="message" type="text" placeholder="Sema au andika ujumbe..." autocomplete="off">
-<button id="send" type="button">TUMA</button>
-</div>
-<input id="file" type="file" accept="image/jpeg,image/png,image/webp" hidden>
-<div class="small">RIGAN AI ULTIMATE</div>
-</section>
-
+:root{--green:#21e879;--bg:#050a08;--panel:#101a15;--line:#168b50}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#effff5;font-family:Arial,sans-serif;min-height:100vh}header{text-align:center;padding:16px 10px;border-bottom:2px solid var(--green);background:#07110b;position:sticky;top:0;z-index:3}h1{font-size:clamp(21px,5vw,32px);margin:0;color:var(--green);letter-spacing:1px}.sub{color:#a4dabb;font-size:12px;margin-top:6px}#chat{height:calc(100dvh - 240px);min-height:260px;overflow-y:auto;padding:15px 12px 22px;max-width:900px;margin:auto}.bubble{max-width:94%;padding:12px 14px;margin:10px 0;border:1px solid var(--line);border-radius:15px;background:#0d1711;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}.user{margin-left:auto;border-color:#4a9ee8;background:#0b1722}.bot{margin-right:auto}.who{font-size:11px;color:#82f5ad;margin-bottom:5px;font-weight:bold}.bubble img{display:block;max-width:100%;height:auto;border-radius:10px;margin-top:9px}.controls{position:sticky;bottom:0;background:#07100b;border-top:2px solid var(--green);padding:10px 12px calc(12px + env(safe-area-inset-bottom));z-index:2}.buttons{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:9px}button{border:1px solid var(--green);background:#07100b;color:var(--green);border-radius:11px;padding:11px 5px;font-size:13px;font-weight:bold;min-height:45px;cursor:pointer}button:disabled{opacity:.5}.entry{display:flex;gap:7px}#message{flex:1;min-width:0;background:#0b1510;border:1px solid var(--green);border-radius:11px;color:white;padding:13px;font-size:16px;outline:none}#send{background:var(--green);color:#001a0b;padding:0 18px}#status{font-size:12px;color:#a5f6c1;min-height:17px;padding:0 2px 5px}.small{font-size:11px;color:#9caa9f;text-align:center;margin-top:7px}.panel{max-width:900px;margin:12px auto;padding:12px;background:var(--panel);border:1px solid #244b35;border-radius:12px}input[type=password]{width:100%;padding:12px;background:#07100b;color:white;border:1px solid var(--green);border-radius:9px;margin:6px 0}@media(max-width:390px){button{font-size:11px;padding:9px 2px}}
+</style></head><body>
+<header><h1>RIGAN AI ULTIMATE</h1><div class="sub">KENYA ORIGIN 🇰🇪 • SMART MEMORY • VOICE • VISION</div></header>
+<main id="chat"><div class="bubble bot"><div class="who">RIGAN AI</div>Karibu! Mimi ni RIGAN AI ULTIMATE. Naweza kukumbuka mazungumzo yako kupitia kumbukumbu salama za akaunti hii. Andika ujumbe au tumia vitufe hapa chini.</div></main>
+<section class="controls"><div id="status"></div><div class="buttons"><button id="listen">🎙️ SIKILIZA</button><button id="voice">🔊 SAUTI ON</button><button id="photo">🖼️ PICHA</button><button id="owner">🔐 OWNER PIN</button></div><div class="entry"><input id="message" placeholder="Andika ujumbe wako..." autocomplete="off"><button id="send">TUMA</button></div><input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden><div class="small">RIGAN AI ULTIMATE • SMART MEMORY EDITION</div></section>
+<div class="panel" id="pinPanel" hidden><b>Owner verification</b><p class="small">Ingiza PIN ya mmiliki iliyowekwa kwenye Render Environment.</p><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="Owner PIN"><button id="verify">THIBITISHA</button><button id="logout">OWNER LOGOUT</button></div>
 <script>
-const chat=document.getElementById('chat');
-const input=document.getElementById('message');
-const statusEl=document.getElementById('status');
-const fileInput=document.getElementById('file');
-
-let conversationId=null;
-let csrfToken=null;
-let voiceOn=true;
-let selectedImage=null;
-let busy=false;
-
-function status(t){statusEl.textContent=t||'';}
-
-async function initializeSession(){
- const res=await fetch('/api/session',{credentials:'same-origin'});
- if(!res.ok)throw new Error('Session initialization failed');
- const data=await res.json();
- conversationId=data.conversation_id;
- csrfToken=data.csrf_token;
+const chat=document.getElementById('chat'),input=document.getElementById('message'),statusEl=document.getElementById('status'),fileInput=document.getElementById('file');
+const conversationId=localStorage.getItem('rigan_smart_conversation')||((crypto.randomUUID)?crypto.randomUUID():String(Date.now())+Math.random());localStorage.setItem('rigan_smart_conversation',conversationId);
+let voiceOn=true,selectedImage=null,busy=false,lastAnswer='';
+function status(t){statusEl.textContent=t||''}
+function addBubble(text,who='bot',img=null){const b=document.createElement('div');b.className='bubble '+who;const w=document.createElement('div');w.className='who';w.textContent=who==='user'?'WEWE':'RIGAN AI';b.appendChild(w);const t=document.createElement('div');t.textContent=text||'';b.appendChild(t);if(img){const im=document.createElement('img');im.src=img;im.alt='Picha';b.appendChild(im)}chat.appendChild(b);chat.scrollTop=chat.scrollHeight;return b}
+function speak(t){
+    if(!voiceOn||!('speechSynthesis'in window))return;
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(t);
+    u.lang='sw-KE';
+    speechSynthesis.speak(u)
 }
 
-function addBubble(text,who='bot',imageUrl=null){
- const box=document.createElement('div');
- box.className='bubble '+who;
- const label=document.createElement('div');
- label.className='who';
- label.textContent=who==='user'?'WEWE':'RIGAN AI';
- box.appendChild(label);
- const body=document.createElement('div');
- body.textContent=text||'';
- box.appendChild(body);
- if(imageUrl){
-  const img=document.createElement('img');
-  img.src=imageUrl;
-  img.alt='Picha';
-  box.appendChild(img);
- }
- chat.appendChild(box);
- chat.scrollTop=chat.scrollHeight;
- return box;
-}
-
-function speak(text){
- if(!voiceOn||!('speechSynthesis' in window))return;
- speechSynthesis.cancel();
- const u=new SpeechSynthesisUtterance(text);
- u.lang='sw-KE';
- u.rate=1;
- speechSynthesis.speak(u);
+async function jsonResponse(r){
+    let d;
+    try{
+        d=await r.json()
+    }catch(e){
+        throw new Error('Server imerudisha jibu lisilosomeka.')
+    }
+    if(!r.ok)throw new Error(d.error||'Ombi halikufanikiwa.');
+    return d
 }
 
 async function send(){
- const text=input.value.trim();
- if(busy||(!text&&!selectedImage))return;
- if(!conversationId||!csrfToken){
-  status('Inaandaa session...');
-  return;
- }
+    const text=input.value.trim();
+    if(busy||(!text&&!selectedImage))return;
 
- if(!selectedImage&&/^(tengeneza picha|generate image|draw image)\s+/i.test(text)){
-  input.value='';
-  const prompt=text.replace(/^(tengeneza picha|generate image|draw image)\s+(ya\s+)?/i,'');
-  await generateImage(prompt);
-  return;
- }
+    busy=true;
+    document.getElementById('send').disabled=true;
 
- busy=true;
- document.getElementById('send').disabled=true;
- const localImage=selectedImage?URL.createObjectURL(selectedImage):null;
- addBubble(text||'Tafadhali chambua picha hii.','user',localImage);
+    addBubble(
+        text||'Chunguza picha hii.',
+        'user',
+        selectedImage?URL.createObjectURL(selectedImage):null
+    );
 
- const form=new FormData();
- form.append('message',text);
- if(selectedImage)form.append('image',selectedImage);
+    const fd=new FormData();
+    fd.append('message',text);
+    fd.append('conversation_id',conversationId);
 
- input.value='';
- selectedImage=null;
- fileInput.value='';
- status('RIGAN AI inafikiri...');
+    if(selectedImage)fd.append('image',selectedImage);
 
- try{
-  const res=await fetch('/api/chat',{
-   method:'POST',
-   credentials:'same-origin',
-   headers:{'X-CSRF-Token':csrfToken},
-   body:form
-  });
-  const data=await res.json();
-  if(!res.ok)throw new Error(data.error||'Hitilafu imetokea');
-  addBubble(data.reply);
-  speak(data.reply);
-  status('');
- }catch(e){
-  addBubble('Samahani: '+e.message);
-  status('Angalia muunganisho au Render Logs.');
- }finally{
-  if(localImage)URL.revokeObjectURL(localImage);
-  busy=false;
-  document.getElementById('send').disabled=false;
-  input.focus();
- }
+    input.value='';
+    selectedImage=null;
+    fileInput.value='';
+
+    status('RIGAN inafikiri na kuangalia kumbukumbu...');
+
+    try{
+        const d=await jsonResponse(
+            await fetch('/api/chat',{
+                method:'POST',
+                body:fd
+            })
+        );
+
+        lastAnswer=d.reply;
+        addBubble(d.reply);
+        speak(d.reply);
+        status(d.owner?'Owner verified':'');
+    }catch(e){
+        addBubble('Samahani: '+e.message);
+        status('Angalia API key, database au Render Logs.');
+    }finally{
+        busy=false;
+        document.getElementById('send').disabled=false;
+        input.focus()
+    }
 }
 
-document.getElementById('send').addEventListener('click',send);
-input.addEventListener('keydown',e=>{if(e.key==='Enter')send();});
-document.getElementById('picture').onclick=()=>fileInput.click();
+document.getElementById('send').onclick=send;
+
+input.addEventListener('keydown',e=>{
+    if(e.key==='Enter')send()
+});
+
+document.getElementById('photo').onclick=()=>{
+    fileInput.click()
+};
 
 fileInput.onchange=()=>{
- const file=fileInput.files[0]||null;
- if(!file){selectedImage=null;return;}
- const allowed=['image/jpeg','image/png','image/webp'];
- if(!allowed.includes(file.type)){
-  status('Tumia JPG, PNG au WEBP.');
-  fileInput.value='';
-  selectedImage=null;
-  return;
- }
- if(file.size>6*1024*1024){
-  status('Picha iwe chini ya 6 MB.');
-  fileInput.value='';
-  selectedImage=null;
-  return;
- }
- selectedImage=file;
- status('Picha imechaguliwa. Andika swali kisha bonyeza TUMA.');
+    selectedImage=fileInput.files[0]||null;
+    if(selectedImage){
+        status('Picha imechaguliwa. Andika swali kisha TUMA.')
+    }
 };
 
 document.getElementById('voice').onclick=()=>{
- voiceOn=!voiceOn;
- document.getElementById('voice').classList.toggle('active',voiceOn);
- document.getElementById('voice').textContent=voiceOn?'🔊 SAUTI ON':'🔇 SAUTI OFF';
- if(!voiceOn&&'speechSynthesis'in window)speechSynthesis.cancel();
+    voiceOn=!voiceOn;
+
+    document.getElementById('voice').textContent=
+        voiceOn?'🔊 SAUTI ON':'🔇 SAUTI OFF';
+
+    if(!voiceOn&&'speechSynthesis'in window){
+        speechSynthesis.cancel()
+    }
 };
 
 document.getElementById('listen').onclick=()=>{
- const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
- if(!SR){status('Browser hii haitumii speech recognition. Jaribu Chrome.');return;}
- const rec=new SR();
- rec.lang='sw-KE';
- rec.interimResults=false;
- status('Ninasikiliza... Ruhusu microphone.');
- rec.onresult=e=>{
-  input.value=e.results[0][0].transcript;
-  status('Sauti imegeuzwa kuwa maandishi. Bonyeza TUMA.');
- };
- rec.onerror=e=>status('Tatizo la microphone: '+e.error);
- rec.onend=()=>{
-  if(statusEl.textContent==='Ninasikiliza... Ruhusu microphone.')status('');
- };
- rec.start();
+    const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+
+    if(!SR){
+        status('Browser haitumii speech recognition. Jaribu Chrome.');
+        return
+    }
+
+    const rec=new SR();
+    rec.lang='sw-KE';
+    rec.interimResults=false;
+
+    status('Ninasikiliza...');
+
+    rec.onresult=e=>{
+        input.value=e.results[0][0].transcript;
+        status('Sauti imegeuzwa kuwa maandishi. Bonyeza TUMA.')
+    };
+
+    rec.onerror=e=>{
+        status('Microphone: '+e.error)
+    };
+
+    rec.start()
 };
 
-async function generateImage(prompt){
- if(!prompt.trim()||busy)return;
- if(!conversationId||!csrfToken){status('Session haijakamilika.');return;}
- busy=true;
- document.getElementById('send').disabled=true;
- addBubble(prompt,'user');
- status('RIGAN AI inatengeneza picha...');
- try{
-  const res=await fetch('/api/generate-image',{
-   method:'POST',
-   credentials:'same-origin',
-   headers:{
-    'Content-Type':'application/json',
-    'X-CSRF-Token':csrfToken
-   },
-   body:JSON.stringify({prompt})
-  });
-  const data=await res.json();
-  if(!res.ok)throw new Error(data.error||'Image generation failed');
-  addBubble(data.message||'Picha imetengenezwa.','bot',data.image||null);
-  status(data.image?'Picha imetengenezwa.':'Model imerudisha jibu bila picha.');
- }catch(e){
-  addBubble('Imeshindikana kutengeneza picha: '+e.message);
-  status('');
- }finally{
-  busy=false;
-  document.getElementById('send').disabled=false;
- }
-}
+document.getElementById('owner').onclick=()=>{
+    document.getElementById('pinPanel').hidden=
+        !document.getElementById('pinPanel').hidden
+};
 
-initializeSession().then(()=>status('')).catch(()=>{
- status('Imeshindikana kuanzisha session. Refresh ukurasa.');
-});
-</script>
-</body>
-</html>
-"""
+document.getElementById('verify').onclick=async()=>{
+    try{
+        const d=await jsonResponse(
+            await fetch('/api/owner/verify',{
+                method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({
+                    pin:document.getElementById('pin').value
+                })
+            })
+        );
+
+        status(d.message);
+        document.getElementById('pin').value='';
+    }catch(e){
+        status(e.message)
+    }
+};
+
+document.getElementById('logout').onclick=async()=>{
+    try{
+        await fetch('/api/owner/logout',{method:'POST'});
+        status('Owner mode imetoka.')
+    }catch(e){
+        status(e.message)
+    }
+};
+</script></body></html>'''
 
 
-# ------------------------- SECURITY HEADERS -------------------------
+# ---------------- ROUTES ----------------
 
-@app.after_request
-def security_headers(response):
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = (
-        "camera=(), geolocation=(), payment=()"
-    )
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob: https:; "
-        "connect-src 'self'; "
-        "object-src 'none'; "
-        "base-uri 'self'; "
-        "frame-ancestors 'none';"
-    )
-    return response
-
-
-# ------------------------- ROUTES -------------------------
-
-@app.route("/", methods=["GET"])
+@app.get("/")
 def home():
     return render_template_string(PAGE)
 
 
-@app.route("/api/session", methods=["GET"])
-@rate_limit("session")
-def create_session():
-    conversation_id, csrf_token = ensure_session()
-    return jsonify(
-        conversation_id=conversation_id,
-        csrf_token=csrf_token
-    )
-
-
-@app.route("/health", methods=["GET"])
+@app.get("/health")
 def health():
     return jsonify({
         "status": "ok",
         "app": APP_NAME,
-        "database": (
-            "postgresql" if DATABASE_URL and psycopg2 else "sqlite"
-        ),
+        "origin_country": ORIGIN_COUNTRY,
+        "database": "postgresql" if DATABASE_URL else "sqlite",
         "api_key_configured": bool(OPENROUTER_API_KEY),
-        "security": "enabled",
+        "owner_pin_configured": bool(OWNER_PIN),
+        "memory": "enabled",
+        "timezone": "Africa/Nairobi",
     })
 
 
-@app.route("/api/chat", methods=["POST"])
-@rate_limit("chat")
-@require_csrf
+@app.post("/api/owner/verify")
+def owner_verify():
+    payload = request.get_json(silent=True) or {}
+    supplied = str(payload.get("pin", ""))
+
+    if not OWNER_PIN:
+        return jsonify(
+            error="OWNER_PIN haijawekwa kwenye Render Environment."
+        ), 503
+
+    if not supplied or not hmac.compare_digest(supplied, OWNER_PIN):
+        return jsonify(error="PIN si sahihi."), 401
+
+    session.clear()
+    session["owner_verified"] = True
+    session.permanent = True
+
+    register_user_if_needed("owner-ligan-murangiri")
+
+    return jsonify(
+        ok=True,
+        owner=True,
+        message=f"Karibu {OWNER_NAME}. Owner ametambuliwa kwa PIN."
+    )
+
+
+@app.post("/api/owner/logout")
+def owner_logout():
+    session.pop("owner_verified", None)
+    session.pop("rigan_user_id", None)
+
+    return jsonify(
+        ok=True,
+        message="Owner mode imefungwa."
+    )
+
+
+@app.get("/api/memories")
+def memories():
+    user_id = get_user_id()
+    register_user_if_needed(user_id)
+
+    rows = get_memories(user_id, 100)
+
+    return jsonify(
+        memories=[
+            {
+                "category": r["category"],
+                "content": r["content"],
+                "created_at": r["created_at"]
+            }
+            for r in rows
+        ],
+        owner=is_owner()
+    )
+
+
+@app.post("/api/memories")
+def add_memory():
+    payload = request.get_json(silent=True) or {}
+    content = str(payload.get("content", "")).strip()
+
+    if not content:
+        return jsonify(
+            error="Andika kumbukumbu unayotaka kuhifadhi."
+        ), 400
+
+    user_id = get_user_id()
+    register_user_if_needed(user_id)
+
+    save_memory(
+        user_id,
+        content,
+        "user_note",
+        "explicit_request"
+    )
+
+    return jsonify(
+        ok=True,
+        message="Kumbukumbu imehifadhiwa."
+    )
+
+
+@app.get("/api/history")
+def history():
+    user_id = get_user_id()
+    register_user_if_needed(user_id)
+
+    conversation_id = (
+        request.args.get("conversation_id") or ""
+    ).strip()
+
+    if not conversation_id or len(conversation_id) > 100:
+        return jsonify(error="conversation_id si sahihi."), 400
+
+    rows = get_recent_history(user_id, conversation_id, 100)
+
+    return jsonify(messages=rows)
+
+
+@app.post("/api/chat")
 def chat():
     try:
-        conversation_id = session.get("conversation_id")
-        if not conversation_id:
-            return jsonify(error="Session haipo. Refresh ukurasa."), 403
-
         message = (request.form.get("message") or "").strip()
-        if len(message) > MAX_MESSAGE_LENGTH:
-            return jsonify(error="Ujumbe ni mrefu sana."), 400
 
-        image = request.files.get("image")
-        if not message and not image:
-            return jsonify(error="Andika ujumbe au chagua picha."), 400
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+            message = str(payload.get("message") or message).strip()
+            conversation_id = str(
+                payload.get("conversation_id") or ""
+            ).strip()
+            image_file = None
+        else:
+            conversation_id = (
+                request.form.get("conversation_id") or ""
+            ).strip()
 
-        user_content = message or "Tafadhali eleza picha hii."
+            image_file = (
+                request.files.get("image")
+                or request.files.get("photo")
+            )
+
+        if not conversation_id or len(conversation_id) > 100:
+            return jsonify(
+                error="conversation_id haipo au si sahihi."
+            ), 400
+
+        if not message and not image_file:
+            return jsonify(
+                error="Andika ujumbe au chagua picha."
+            ), 400
+
+        user_id = get_user_id()
+        register_user_if_needed(user_id)
+
+        if message:
+            command_reply = memory_command(user_id, message)
+
+            if command_reply:
+                save_message(
+                    user_id, conversation_id, "user", message
+                )
+                save_message(
+                    user_id, conversation_id, "assistant", command_reply
+                )
+
+                return jsonify(
+                    reply=command_reply,
+                    owner=is_owner()
+                )
+
+        user_text = message or "Tafadhali eleza picha niliyotuma."
+
+        save_message(
+            user_id,
+            conversation_id,
+            "user",
+            user_text + (" [picha ilitumwa]" if image_file else "")
+        )
+
+        auto_capture_memories(user_id, message)
+
         identity_reply = (
-            creator_identity_answer(message) if not image else None
+            creator_identity_answer(message)
+            if not image_file else None
         )
 
         if identity_reply:
-            save_message(conversation_id, "user", user_content)
-            save_message(conversation_id, "assistant", identity_reply)
-            return jsonify(reply=identity_reply)
+            save_message(
+                user_id,
+                conversation_id,
+                "assistant",
+                identity_reply
+            )
 
-        history = get_history(conversation_id)
+            return jsonify(
+                reply=identity_reply,
+                owner=is_owner()
+            )
 
-        if image:
-            if image.mimetype not in (
-                "image/jpeg", "image/png", "image/webp"
+        system_prompt = build_system_prompt(
+            user_id,
+            conversation_id,
+            message
+        )
+
+        history_rows = get_recent_history(
+            user_id,
+            conversation_id,
+            16
+        )
+
+        if history_rows and history_rows[-1]["role"] == "user":
+            history_rows = history_rows[:-1]
+
+        messages = [
+            {"role": "system", "content": system_prompt}
+        ]
+
+        messages.extend(history_rows)
+
+        if image_file:
+            if image_file.mimetype not in (
+                "image/jpeg",
+                "image/png",
+                "image/webp"
             ):
-                return jsonify(error="Tumia JPG, PNG au WEBP."), 400
+                return jsonify(
+                    error="Tumia picha ya JPG, PNG au WEBP."
+                ), 400
 
-            raw = image.read(MAX_IMAGE_SIZE + 1)
-            validate_image(raw, image.mimetype)
+            raw = image_file.read()
+
+            if len(raw) > 6 * 1024 * 1024:
+                return jsonify(
+                    error="Picha iwe chini ya 6 MB."
+                ), 400
 
             encoded = base64.b64encode(raw).decode("ascii")
-            data_url = f"data:{image.mimetype};base64,{encoded}"
 
-            content = [
-                {"type": "text", "text": user_content},
+            user_content = [
+                {"type": "text", "text": user_text},
                 {
                     "type": "image_url",
-                    "image_url": {"url": data_url}
-                },
+                    "image_url": {
+                        "url": (
+                            f"data:{image_file.mimetype};base64,{encoded}"
+                        )
+                    }
+                }
             ]
-            model = VISION_MODEL
-        else:
-            content = user_content
-            model = CHAT_MODEL
 
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        messages.extend(history)
-        messages.append({"role": "user", "content": content})
+            messages.append({
+                "role": "user",
+                "content": user_content
+            })
+
+            model = VISION_MODEL
+
+        else:
+            messages.append({
+                "role": "user",
+                "content": message
+            })
+
+            model = CHAT_MODEL
 
         reply = openrouter_chat(messages, model)
 
         save_message(
+            user_id,
             conversation_id,
-            "user",
-            user_content + (" [picha ilitumwa]" if image else "")
+            "assistant",
+            reply
         )
-        save_message(conversation_id, "assistant", reply)
 
-        return jsonify(reply=reply)
-
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 400
-
-    except requests.RequestException:
-        app.logger.exception("Chat network error")
         return jsonify(
-            error="Huduma ya AI haipatikani kwa sasa. Jaribu tena."
-        ), 502
+            reply=reply,
+            owner=is_owner()
+        )
 
-    except Exception:
-        app.logger.exception("Chat endpoint failed")
+    except Exception as exc:
+        app.logger.exception("RIGAN chat failed")
+
         return jsonify(
-            error="Hitilafu ya ndani imetokea. Jaribu tena."
+            error=str(exc)[:700]
         ), 500
 
 
-@app.route("/api/generate-image", methods=["POST"])
-@rate_limit("image")
-@require_csrf
-def generate_image():
+@app.post("/api/generate-image")
+def generate_image_route():
     try:
-        if not session.get("conversation_id"):
-            return jsonify(error="Session haipo."), 403
-
         payload = request.get_json(silent=True) or {}
-        prompt = payload.get("prompt")
 
-        if not isinstance(prompt, str):
-            return jsonify(error="Prompt si sahihi."), 400
+        prompt = str(
+            payload.get("prompt") or ""
+        ).strip()
 
-        prompt = prompt.strip()
         if not prompt:
-            return jsonify(error="Andika maelezo ya picha."), 400
+            return jsonify(
+                error="Andika maelezo ya picha unayotaka."
+            ), 400
 
-        if len(prompt) > MAX_IMAGE_PROMPT:
-            return jsonify(error="Maelezo ya picha ni marefu sana."), 400
+        if len(prompt) > 1500:
+            return jsonify(
+                error="Maelezo ya picha ni marefu sana."
+            ), 400
 
-        response = requests.post(
-            f"{OPENROUTER_BASE_URL}/images",
-            headers=api_headers(),
-            json={
-                "model": IMAGE_MODEL,
-                "prompt": prompt,
-                "size": "1024x1024",
-            },
-            timeout=IMAGE_TIMEOUT,
+        user_id = get_user_id()
+        register_user_if_needed(user_id)
+
+        image = make_image(prompt)
+
+        return jsonify(
+            image=image,
+            message="Picha imetengenezwa na RIGAN AI."
         )
 
-        if not response.ok:
-            raise RuntimeError(
-                safe_api_error(response, "OpenRouter image")
-            )
+    except Exception as exc:
+        app.logger.exception("RIGAN image generation failed")
 
-        data = response.json()
-        items = data.get("data") or []
-        item = items[0] if items else {}
-
-        b64 = item.get("b64_json")
-        if b64:
-            try:
-                decoded = base64.b64decode(b64, validate=True)
-            except Exception:
-                raise RuntimeError("Image response is invalid.")
-
-            if len(decoded) > 7 * 1024 * 1024:
-                raise RuntimeError("Generated image is too large.")
-
-            if not decoded.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise RuntimeError("Generated image format is invalid.")
-
-            return jsonify(
-                message="Picha imetengenezwa.",
-                image="data:image/png;base64," + b64
-            )
-
-        image_url = item.get("url")
-        if image_url:
-            parsed = urlparse(image_url)
-            if parsed.scheme != "https" or not parsed.hostname:
-                raise RuntimeError("Image URL is invalid.")
-            return jsonify(
-                message="Picha imetengenezwa.",
-                image=image_url
-            )
-
-        choices = data.get("choices") or []
-        if choices:
-            msg = choices[0].get("message") or {}
-            images = msg.get("images") or []
-            if images and isinstance(images[0], dict):
-                image_url = (
-                    images[0].get("image_url", {}).get("url")
-                )
-                if image_url:
-                    return jsonify(
-                        message="Picha imetengenezwa.",
-                        image=image_url
-                    )
-
-        raise RuntimeError(
-            "Model haikurudisha picha inayoweza kuonyeshwa."
-        )
-
-    except requests.RequestException:
-        app.logger.exception("Image network error")
         return jsonify(
-            error="Huduma ya picha haipatikani kwa sasa."
-        ), 502
-
-    except RuntimeError as exc:
-        app.logger.warning("Image service error: %s", str(exc))
-        return jsonify(
-            error="Image generation imeshindwa. "
-                  "Angalia model au API configuration."
-        ), 502
-
-    except Exception:
-        app.logger.exception("Image generation failed")
-        return jsonify(
-            error="Hitilafu imetokea wakati wa kutengeneza picha."
+            error=str(exc)[:700]
         ), 500
 
 
 @app.errorhandler(413)
-def file_too_large(_error):
+def too_large(_error):
     return jsonify(
-        error="Faili ni kubwa mno. Tumia picha chini ya 6 MB."
+        error="Faili ni kubwa sana. Punguza ukubwa wa picha."
     ), 413
 
 
-# ------------------------- STARTUP -------------------------
+# ---------------- START APPLICATION ----------------
 
 try:
     init_db()
-    app.logger.info("%s database initialized.", APP_NAME)
-except Exception:
-    app.logger.exception("Database initialization failed")
+    app.logger.info(
+        "RIGAN Smart Memory database initialized"
+    )
+
+except Exception as startup_error:
+    app.logger.exception(
+        "RIGAN database startup failed: %s",
+        startup_error
+    )
 
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port, debug=False)
-            
+
+    app.run(
+        host="0.0.0.0",
+        port=port
+        )
